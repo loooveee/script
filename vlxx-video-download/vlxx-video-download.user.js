@@ -1,18 +1,20 @@
 // ==UserScript==
 // @name         VLXX Video Download
 // @namespace    https://github.com/loooveee
-// @version      1.0.1
-// @description  Tải video trên vlxx.net thành file MP4 đặt tên theo diễn viên và mã phim, kèm file mô tả, ngay trong trình duyệt.
+// @version      1.2.0
+// @description  Tải video trên vlxx.* và viet69.* thành file MP4 đặt tên theo diễn viên và mã phim (hoặc tên bài), kèm file mô tả, ngay trong trình duyệt.
 // @author       loooveee
 // @homepageURL  https://github.com/loooveee/script/tree/main/vlxx-video-download
 // @supportURL   https://github.com/loooveee/script/issues
 // @downloadURL  https://raw.githubusercontent.com/loooveee/script/main/vlxx-video-download/vlxx-video-download.user.js
 // @updateURL    https://raw.githubusercontent.com/loooveee/script/main/vlxx-video-download/vlxx-video-download.user.js
 // @include      /^https?:\/\/(www\.)?vlxx\.[a-z0-9-]+(:\d+)?\//
+// @include      /^https?:\/\/(www\.)?viet69\.[a-z0-9-]+(:\d+)?\//
 // @noframes
 // @run-at       document-idle
 // @require      https://cdn.jsdelivr.net/npm/mux.js@7.1.0/dist/mux.min.js#sha256=eb088a07f954554db7c38114487b21df6d1f28c4a84d53003644e962c7567b5b
 // @grant        GM_registerMenuCommand
+// @grant        GM_webRequest
 // @grant        GM_xmlhttpRequest
 // @connect      *
 // ==/UserScript==
@@ -27,17 +29,34 @@
   const RETRIES = 4;
   const SEG_TIMEOUT = 45000;
 
-  // Trang hay đổi tên miền (vlxx.net, vlxx.phd...), nên @include khớp mọi tên miền dạng vlxx.<đuôi>;
-  // script chỉ dùng đường dẫn tương đối và location của trang đang mở, không ghi cứng tên miền nào.
+  // Hai trang đều hay đổi tên miền (vlxx.net, vlxx.phd..., viet69.be...), nên @include khớp mọi tên miền
+  // dạng vlxx.<đuôi> / viet69.<đuôi>; script chỉ dùng đường dẫn tương đối và location của trang đang mở,
+  // không ghi cứng tên miền nào.
   //
   // Cách hoạt động:
-  //  1. Trang /video/<tên>/<id>/ nhúng trình phát trong một iframe (mỗi server một địa chỉ, kết thúc bằng /s1, /s2...).
-  //     Server chưa mở thì hỏi /ajax.php để lấy địa chỉ iframe.
-  //  2. Trang trình phát chứa sẵn link playlist HLS trong biến window.__SRC.
-  //  3. Mỗi đoạn video trong playlist là một file bắt đầu bằng phần đầu của ảnh PNG, theo sau là dữ liệu MPEG-TS:
-  //     tìm vị trí bắt đầu của MPEG-TS rồi bỏ phần phía trước.
-  //  4. mux.js chuyển các đoạn MPEG-TS thành MP4 (không mã hoá lại), ghi thẳng ra file.
-  // Trang trình phát và playlist nằm ở tên miền khác, không cho vlxx đọc trực tiếp, nên được tải bằng GM_xmlhttpRequest.
+  //  VLXX:
+  //   1. Trang /video/<tên>/<id>/ nhúng trình phát trong một iframe (mỗi server một địa chỉ, kết thúc bằng /s1, /s2...).
+  //      Server chưa mở thì hỏi /ajax.php để lấy địa chỉ iframe.
+  //   2. Trang trình phát chứa sẵn link playlist HLS trong biến window.__SRC.
+  //   3. Mỗi đoạn video trong playlist là một file bắt đầu bằng phần đầu của ảnh PNG, theo sau là dữ liệu MPEG-TS:
+  //      tìm vị trí bắt đầu của MPEG-TS rồi bỏ phần phía trước.
+  //   4. mux.js chuyển các đoạn MPEG-TS thành MP4 (không mã hoá lại), ghi thẳng ra file.
+  //  Viet69:
+  //   1. Trang bài viết chứa div.movieLoader[data-movie][data-type] và các nút .video2-btn cho từng server.
+  //   2. POST /get.video.php (type 10 thì /get.xvideo.php) để lấy iframe trình phát.
+  //   3. Trang trình phát thường là emb.cd-vs.com: gọi /api/get-video?id=<uuid> trên chính tên miền đó,
+  //      lần lượt từng server (counter + tried_ids) cho tới khi có link dùng được.
+  //   4. Link trả về là playlist m3u8 (đoạn .png + MPEG-TS như VLXX) hoặc trang blogger.com chứa link MP4
+  //      trực tiếp (itag 18/22) — trường hợp này tải thẳng MP4 theo từng đoạn (Range), không cần ghép.
+  // Trang trình phát và playlist nằm ở tên miền khác, không cho đọc trực tiếp từ trang, nên được tải bằng GM_xmlhttpRequest.
+  //
+  // Vượt Cloudflare: tên miền trình phát đôi khi đưa ra bài kiểm tra Cloudflare khi thấy yêu cầu từ
+  // GM_xmlhttpRequest. Script không "phá" bài kiểm tra mà đi đường vòng:
+  //   1. Thử GM_xmlhttpRequest như bình thường (thường qua luôn nếu trình phát đã được mở trên trang).
+  //   2. Bị chặn thì mở iframe ẩn trỏ tới trang trình phát để chính trình duyệt giải bài kiểm tra
+  //      (cookie cf_clearance được lưu vào trình duyệt), rồi thử lại.
+  //   3. Vẫn chặn thì dùng GM_webRequest bắt link video (m3u8 / googlevideo) từ chính các yêu cầu mạng
+  //      của trình phát đang chạy trên trang — trình duyệt đã qua kiểm tra nên không bao giờ bị chặn.
 
   const muxjs = (typeof window !== "undefined" && window.muxjs) || globalThis.muxjs;
 
@@ -86,13 +105,20 @@
 
   let useGM = false; // Bật khi trình duyệt chặn CORS (tên miền phụ): chuyển sang GM_xmlhttpRequest
 
-  function gmGet(url, signal, timeout) {
+  function gmGet(url, signal, timeout, referer) {
     return new Promise((resolve, reject) => {
       const req = GM_xmlhttpRequest({
         method: "GET", url, responseType: "arraybuffer", timeout,
-        headers: { Referer: location.href },
+        // Gửi kèm các header giống trình duyệt thật để tránh bị coi là bot
+        // (GM_xmlhttpRequest vẫn tự gửi cookie của trình duyệt, kể cả cf_clearance).
+        headers: {
+          Referer: referer || location.href,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+          "Accept-Language": navigator.language || "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+          "User-Agent": navigator.userAgent,
+        },
         onload: (r) => (r.status >= 200 && r.status < 300 ? resolve({ data: r.response, url: r.finalUrl || url })
-          : reject(new Error(`HTTP ${r.status}`))),
+          : reject(httpError(r.status))),
         onerror: () => reject(new Error("Lỗi mạng")),
         ontimeout: () => reject(new Error("Quá thời gian chờ")),
       });
@@ -105,7 +131,8 @@
   }
 
   // viaGM: dùng ngay GM_xmlhttpRequest (trang trình phát và playlist không cho đọc qua CORS).
-  async function getBytes(url, signal, timeout = SEG_TIMEOUT, viaGM = false) {
+  // referer: trang nguồn gửi kèm; mặc định là trang đang mở.
+  async function getBytes(url, signal, timeout = SEG_TIMEOUT, viaGM = false, referer = null) {
     const hasGM = typeof GM_xmlhttpRequest === "function";
     if (!(hasGM && (useGM || viaGM))) {
       const ctl = new AbortController();
@@ -126,7 +153,7 @@
         signal?.removeEventListener("abort", onAbort);
       }
     }
-    return gmGet(url, signal, timeout);
+    return gmGet(url, signal, timeout, referer);
   }
 
   function httpError(status) {
@@ -144,7 +171,7 @@
       try {
         return await fn();
       } catch (e) {
-        if (e.name === "AbortError" || e.status === 404) throw e;
+        if (e.name === "AbortError" || e.status === 404 || e.status === 403 || e.status === 416) throw e;
         last = e;
         await sleep(1000 * (i + 1));
       }
@@ -161,8 +188,35 @@
     return m ? m[1] : null;
   }
 
-  // Tên, mã phim, diễn viên, mô tả và danh sách server lấy từ trang đang mở.
+  // Trả về thông tin trang đang mở, hoặc null nếu không phải trang video được hỗ trợ.
+  // servers: mỗi phần tử mô tả một server (vlxx: số thứ tự; viet69: { label, movie, type }); active: chỉ số trong servers.
   function readPage() {
+    return readViet69() || readVlxx();
+  }
+
+  function readViet69() {
+    const holder = document.querySelector(".movieLoader[data-movie]");
+    const buttons = [...document.querySelectorAll(".video2-btn[data-video]")];
+    if (!holder && !buttons.length) return null;
+    const defaultType = parseInt(holder?.dataset.type, 10) || 25;
+    let servers = buttons.map((b, i) => ({
+      label: b.textContent.trim() || `Server #${i + 1}`,
+      movie: b.dataset.video,
+      type: parseInt(b.dataset.type, 10) || defaultType,
+    }));
+    if (!servers.length) servers = [{ label: "Server #1", movie: holder.dataset.movie, type: defaultType }];
+    const selected = buttons.findIndex((b) => b.classList.contains("selected"));
+    const id = (document.querySelector("div[id^=post-]")?.id.match(/(\d+)$/) || [])[1] || "";
+    const title = ((document.querySelector("h2.siteheading a")?.textContent || "").replace(/\s+/g, " ").trim()
+      || document.title.replace(/\s+-\s*Viet69.*$/i, "").trim() || "video");
+    return {
+      site: "viet69", id, title, code: id ? `Post #${id}` : "", cast: [],
+      description: "", fileTitle: title, servers, active: selected >= 0 ? selected : 0,
+    };
+  }
+
+  // Tên, mã phim, diễn viên, mô tả và danh sách server lấy từ trang đang mở.
+  function readVlxx() {
     const holder = document.querySelector("#video[data-id]");
     const id = (holder && holder.dataset.id) || parseLocation();
     if (!id) return null;
@@ -171,14 +225,21 @@
     const code = text(".video-code");
     const servers = [...document.querySelectorAll(".video-server[id^=server]")]
       .map((e) => parseInt(e.id.slice(6), 10)).filter(Number.isFinite);
-    const active = parseInt(holder && holder.dataset.sv, 10) || servers[0] || 1;
-    if (!servers.includes(active)) servers.unshift(active);
+    const activeNum = parseInt(holder && holder.dataset.sv, 10) || servers[0] || 1;
+    if (!servers.includes(activeNum)) servers.unshift(activeNum);
     const cast = [...new Set([...document.querySelectorAll(".actress-tag a")].map((a) => a.textContent.trim()).filter(Boolean))];
     const description = text(".video-description");
     // Tên file: "<diễn viên> <mã phim>", ví dụ "Yuna Shiina JUR-914". Thiếu diễn viên hoặc mã thì dùng tên video thay vào.
     const who = cast.slice(0, 3).join(", ");
     const fileTitle = who && code ? `${who} ${code}` : [who || code, title].filter(Boolean).join(" ");
-    return { id, title, code, cast, description, fileTitle, servers, active };
+    return {
+      site: "vlxx", id, title, code, cast, description, fileTitle,
+      servers, active: servers.indexOf(activeNum),
+    };
+  }
+
+  function serverLabel(info, server) {
+    return info.site === "viet69" ? server.label : `Server #${server}`;
   }
 
   // Địa chỉ iframe trình phát của một server: lấy iframe đang hiện nếu đúng server đó, không thì hỏi /ajax.php.
@@ -202,21 +263,301 @@
     return new URL(src, location.href).href;
   }
 
-  // Link playlist HLS của một server, đọc từ biến window.__SRC trong trang trình phát.
+  // Trả về { kind: "hls", url } cho playlist HLS hoặc { kind: "file", url, dur?, quality? } cho MP4 tải thẳng.
   async function resolveSource(info, server, signal) {
-    const embed = await embedUrl(info, server, signal);
-    const { data } = await withRetry(() => getBytes(embed, signal, SEG_TIMEOUT, true), signal);
-    const html = new TextDecoder().decode(data);
-    if (/cf-chl-|challenge-platform|Just a moment\.\.\./.test(html.slice(0, 20000))) {
-      throw new Error("Trình phát đang hiện bước kiểm tra Cloudflare; hãy tải lại trang, bấm phát video rồi thử lại");
+    if (info.site === "viet69") return resolveViet69(server, signal);
+    return resolveVlxx(info, server, signal);
+  }
+
+  // ===================== Vượt Cloudflare =====================
+
+  const CF_MARK = /cf-chl-|challenge-platform|Just a moment\.\.\./;
+
+  function isCfPage(html) {
+    return CF_MARK.test(html.slice(0, 20000));
+  }
+
+  function cfChallengeError() {
+    const e = new Error("Trình phát đang chặn bằng Cloudflare");
+    e.cf = true;
+    return e;
+  }
+
+  // Mở trang trong iframe ẩn để chính trình duyệt giải bài kiểm tra Cloudflare
+  // (cookie cf_clearance được lưu vào trình duyệt cho các lần thử tiếp theo).
+  function warmUp(url, timeoutMs = 15000) {
+    return new Promise((resolve) => {
+      const f = document.createElement("iframe");
+      f.src = url;
+      f.setAttribute("tabindex", "-1");
+      f.setAttribute("aria-hidden", "true");
+      Object.assign(f.style, {
+        position: "fixed", top: "0", left: "0", width: "2px", height: "2px",
+        opacity: "0.01", pointerEvents: "none", border: "0",
+      });
+      const done = () => { clearTimeout(t); f.remove(); resolve(); };
+      const t = setTimeout(done, timeoutMs);
+      f.addEventListener("load", () => setTimeout(done, 4000)); // chờ challenge chạy xong và tự chuyển trang
+      document.documentElement.appendChild(f);
+    });
+  }
+
+  // Bắt link video từ chính các yêu cầu mạng của trình phát đang chạy trên trang
+  // (trình duyệt đã qua Cloudflare nên các yêu cầu này không bị chặn; cần Tampermonkey 5+).
+  function sniffMedia(signal, timeoutMs = 60000) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_webRequest !== "function") {
+        reject(new Error("Trình quản lý script không hỗ trợ GM_webRequest (cần Tampermonkey 5.0 trở lên)"));
+        return;
+      }
+      let ctl;
+      let timer;
+      const onAbort = () => { cleanup(); reject(abortError()); };
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        try { ctl?.abort(); } catch (_) { /* */ }
+      };
+      try {
+        ctl = GM_webRequest([
+          { selector: { url: "*://*/*.m3u8*" }, action: "cancel" },
+          { selector: { url: "*://*.googlevideo.com/*videoplayback*" }, action: "cancel" },
+        ], (info, message) => {
+          if (message !== "request" || !info || !info.url) return;
+          const u = info.url;
+          if (/\.m3u8([?#]|$)/i.test(u)) {
+            cleanup();
+            resolve({ kind: "hls", url: u });
+          } else if (/googlevideo\.com\/videoplayback/i.test(u)) {
+            let itag = 0;
+            try { itag = +new URL(u).searchParams.get("itag") || 0; } catch (_) { /* */ }
+            cleanup();
+            resolve({ kind: "file", url: u, quality: ITAG_QUALITY[itag] || (itag ? `itag ${itag}` : "") });
+          }
+        });
+      } catch (_) {
+        cleanup();
+        reject(new Error("Không cài được bộ bắt link video (GM_webRequest bị chặn bởi trình duyệt)"));
+        return;
+      }
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("Không bắt được link video từ trình phát; hãy bấm play cho video chạy trên trang rồi thử lại"));
+      }, timeoutMs);
+      signal?.addEventListener("abort", onAbort);
+    });
+  }
+
+  // Tải trang trình phát: thử GM_xmlhttpRequest, bị Cloudflare chặn thì hâm nóng bằng iframe ẩn rồi thử lại.
+  // Vẫn chặn thì ném lỗi có cờ cf để tầng trên chuyển sang bắt link từ traffic của trình phát.
+  async function embedPageSmart(url, signal) {
+    const load = async () => {
+      const { data } = await withRetry(() => getBytes(url, signal, SEG_TIMEOUT, true), signal);
+      return new TextDecoder().decode(data);
+    };
+    const page = await load();
+    if (!isCfPage(page)) return page;
+    await warmUp(url);
+    if (signal?.aborted) throw abortError();
+    const page2 = await load();
+    if (!isCfPage(page2)) return page2;
+    throw cfChallengeError();
+  }
+
+  // VLXX: bắt link video mà trình phát yêu cầu — chuyển đúng server trên trang rồi tải lại iframe trình phát.
+  async function sniffVlxx(server, signal) {
+    const live = document.querySelector("#video iframe[src]");
+    if (live && live.src) {
+      try {
+        if (!new RegExp(`/s${server}/?$`).test(new URL(live.src).pathname)) {
+          document.getElementById(`server${server}`)?.click();
+          await sleep(900); // chờ trang đổi iframe sang server này
+        }
+      } catch (_) { /* */ }
     }
-    const m = /__SRC\s*=\s*(\[[\s\S]*?\])\s*;?\s*<\/script>/.exec(html);
+    const f = document.querySelector("#video iframe[src]");
+    if (f) { const u = f.src; f.src = "about:blank"; f.src = u; }
+    return sniffMedia(signal);
+  }
+
+  // Link playlist HLS của một server, đọc từ biến window.__SRC trong trang trình phát.
+  async function resolveVlxx(info, server, signal) {
+    const embed = await embedUrl(info, server, signal);
+    let page;
+    try {
+      page = await embedPageSmart(embed, signal);
+    } catch (e) {
+      if (e.cf) return sniffVlxx(server, signal);
+      throw e;
+    }
+    const m = /__SRC\s*=\s*(\[[\s\S]*?\])\s*;?\s*<\/script>/.exec(page);
     let list = [];
     try { list = m ? JSON.parse(m[1]) : []; } catch (_) { /* không đọc được */ }
     if (!Array.isArray(list)) list = [];
     const src = list.find((s) => s && s.file && s.type === "hls") || list.find((s) => s && s.file);
-    if (!src) throw new Error(`Không tìm thấy link video trong trình phát của server #${server}`);
-    return new URL(src.file, embed).href;
+    if (!src) return sniffVlxx(server, signal); // trang không có __SRC: bắt link từ traffic trình phát
+    return { kind: "hls", url: new URL(src.file, embed).href };
+  }
+
+  function unescapeUrl(u) {
+    return u.replace(/\\\//g, "/").replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  }
+
+  const ITAG_RANK = { 37: 0, 22: 1, 59: 2, 78: 3, 18: 4, 36: 5, 17: 6 };
+  const ITAG_QUALITY = { 37: "1080p", 22: "720p", 59: "480p", 78: "480p", 18: "360p", 36: "360p", 17: "144p" };
+
+  // Trang blogger.com/video.g chứa link MP4 trực tiếp (itag 18/22) trong dữ liệu trình phát,
+  // dạng JSON đã được escape (\u003d = "=", \u0026 = "&"). Chọn bản có độ phân giải cao nhất.
+  function pickBloggerFormat(html) {
+    const re = /https:\/\/[a-z0-9.-]*googlevideo\.com\/videoplayback[^"&\s]*/g;
+    const seen = new Map();
+    for (const m of html.matchAll(re)) {
+      const url = unescapeUrl(m[0]);
+      let q;
+      try { q = new URL(url).searchParams; } catch (_) { continue; }
+      const itag = +q.get("itag");
+      if (!itag || seen.has(itag)) continue;
+      seen.set(itag, { url, dur: parseFloat(q.get("dur")) || 0 });
+    }
+    const best = [...seen.entries()].sort((a, b) => (ITAG_RANK[a[0]] ?? 99) - (ITAG_RANK[b[0]] ?? 99))[0];
+    if (!best) return null;
+    return { url: best[1].url, dur: best[1].dur, quality: ITAG_QUALITY[best[0]] || `itag ${best[0]}` };
+  }
+
+  // Thử lấy 1 byte đầu của một link file: xác nhận link sống và thực sự là video
+  // (videoplayback bị chặn thì trả HTTP 403, để chuỗi lấy nguồn chuyển sang server khác).
+  async function probeMedia(u, signal) {
+    await withRetry(() => new Promise((resolve, reject) => {
+      const req = GM_xmlhttpRequest({
+        method: "GET", url: u, responseType: "arraybuffer", timeout: SEG_TIMEOUT,
+        headers: { Referer: location.href, Range: "bytes=0-0" },
+        onload: (r) => {
+          if (r.status === 206) {
+            const h = typeof r.responseHeaders === "string" ? r.responseHeaders : JSON.stringify(r.responseHeaders || {});
+            const ct = (h.match(/content-type["':\s]*([^"\r\n,;]+)/i) || [])[1] || "";
+            if (/video\//i.test(ct)) resolve();
+            else reject(new Error("Link không phải file video"));
+          } else if (r.status === 200) {
+            resolve(); // máy chủ bỏ qua Range nhưng vẫn trả dữ liệu
+          } else {
+            reject(httpError(r.status));
+          }
+        },
+        onerror: () => reject(new Error("Lỗi mạng")),
+        ontimeout: () => reject(new Error("Quá thời gian chờ")),
+      });
+      signal?.addEventListener("abort", () => { try { req.abort(); } catch (_) { /* */ } reject(abortError()); });
+    }), signal);
+  }
+
+  // Phân loại link từ API của trình phát: m3u8 → HLS, blogger → MP4 trực tiếp, .mp4 → file.
+  async function classifySource(u, signal) {
+    if (/\.m3u8([?#]|$)/i.test(u)) return { kind: "hls", url: u };
+    if (/blogger\.com\/video\.g/i.test(u)) {
+      const { data } = await withRetry(() => getBytes(u, signal, SEG_TIMEOUT, true), signal);
+      const fmt = pickBloggerFormat(new TextDecoder().decode(data));
+      if (!fmt) throw new Error("Không đọc được link tải từ trang blogger");
+      await probeMedia(fmt.url, signal);
+      return { kind: "file", ...fmt };
+    }
+    await probeMedia(u, signal);
+    return { kind: "file", url: u };
+  }
+
+  // Trình phát kiểu emb.cd-vs.com: hỏi /api/get-video?id=<uuid> trên chính tên miền đó,
+  // lần lượt từng server (counter + tried_ids) cho tới khi có link dùng được.
+  async function cdVsSource(embed, uuid, signal) {
+    const origin = new URL(embed).origin;
+    const tried = [];
+    let counter = 0, total = 3, last = null;
+    for (let i = 0; i < 8 && counter < total; i++) {
+      if (signal.aborted) throw abortError();
+      const api = `${origin}/api/get-video?id=${encodeURIComponent(uuid)}&counter=${counter}&tried_ids=${tried.join(",")}`;
+      let j;
+      try {
+        const { data } = await withRetry(() => getBytes(api, signal, SEG_TIMEOUT, true, embed), signal);
+        const text = new TextDecoder().decode(data);
+        if (isCfPage(text)) throw cfChallengeError();
+        j = JSON.parse(text);
+      } catch (e) {
+        if (e.name === "AbortError" || e.cf) throw e;
+        last = e;
+        counter++;
+        continue;
+      }
+      total = j.total || total;
+      if (j.server && !tried.includes(j.server)) tried.push(j.server);
+      const urls = Array.isArray(j.urls) && j.urls.length ? j.urls : (j.url ? [j.url] : []);
+      for (const u of urls) {
+        try {
+          return await classifySource(u, signal);
+        } catch (e) {
+          if (e.name === "AbortError") throw e;
+          last = e;
+        }
+      }
+      counter++;
+    }
+    throw last || new Error("Không lấy được link video từ máy chủ phát");
+  }
+
+  // Trang trình phát của một server: phát hiện kiểu trình phát rồi lấy link video.
+  async function probeEmbed(embed, page, signal) {
+    // Kiểu VLXX: biến __SRC chứa link playlist HLS.
+    const m = /__SRC\s*=\s*(\[[\s\S]*?\])\s*;?\s*<\/script>/.exec(page);
+    if (m) {
+      let list = [];
+      try { list = JSON.parse(m[1]); } catch (_) { /* không đọc được */ }
+      if (!Array.isArray(list)) list = [];
+      const src = list.find((s) => s && s.file && s.type === "hls") || list.find((s) => s && s.file);
+      if (src) return { kind: "hls", url: new URL(src.file, embed).href };
+    }
+    // Kiểu xvideos: html5player.setVideoHLS('...').
+    const xv = /setVideoHLS\(\s*['"]([^'"]+)['"]/.exec(page);
+    if (xv) return { kind: "hls", url: unescapeUrl(xv[1]) };
+    // Kiểu emb.cd-vs.com: trang nhúng khai báo window.videoId, hỏi /api/get-video trên chính tên miền đó.
+    const vm = /window\.videoId\s*=\s*['"]([^'"]+)['"]/.exec(page);
+    const hasApi = /api\/get-video/.test(page);
+    const pm = /\/(?:embed|video)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(embed);
+    if ((vm || (pm && hasApi)) && (vm ? vm[1] : pm[1])) return cdVsSource(embed, vm ? vm[1] : pm[1], signal);
+    // Còn lại: tìm link m3u8 lộ ra trong trang.
+    const m3 = /https?:\/\/[^"'\s]+\.m3u8[^"'\s]*/i.exec(page);
+    if (m3) return { kind: "hls", url: unescapeUrl(m3[0]) };
+    throw new Error("Không nhận ra trình phát của server này (kiểu cũ chưa được hỗ trợ)");
+  }
+
+  // Viet69: bấm nút server để trang tự mở trình phát (trình duyệt tự qua Cloudflare), rồi bắt link
+  // video từ traffic của trình phát đang chạy.
+  function sniffViet69(server, signal) {
+    const btn = [...document.querySelectorAll(".video2-btn[data-video]")].find((b) => b.dataset.video === server.movie);
+    if (btn) btn.click();
+    return sniffMedia(signal);
+  }
+
+  async function resolveViet69(server, signal) {
+    const endpoint = server.type === 10 ? "/get.xvideo.php" : "/get.video.php";
+    const r = await fetch(endpoint, {
+      method: "POST", credentials: "same-origin", signal,
+      headers: { "X-Requested-With": "XMLHttpRequest", "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ movie_id: server.movie, type: String(server.type), index: "1" }),
+    });
+    if (!r.ok) throw httpError(r.status);
+    const src = new DOMParser().parseFromString(await r.text(), "text/html").querySelector("iframe[src]")?.getAttribute("src");
+    if (!src) throw new Error(`Trang không trả về trình phát cho ${server.label}`);
+    const embed = new URL(src, location.href).href;
+    let page;
+    try {
+      page = await embedPageSmart(embed, signal);
+    } catch (e) {
+      if (e.cf) return sniffViet69(server, signal);
+      throw e;
+    }
+    try {
+      return await probeEmbed(embed, page, signal);
+    } catch (e) {
+      if (e.cf) return sniffViet69(server, signal);
+      throw e;
+    }
   }
 
   // ===================== Tên file =====================
@@ -225,7 +566,7 @@
     name = name.replace(/[\\/*?:"<>|\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "");
     name = name.slice(0, 120).replace(/[. ]+$/, "");
     if (/^(CON|PRN|AUX|NUL|COM\d|LPT\d)$/i.test(name.split(".")[0])) name += "_";
-    return name || "vlxx";
+    return name || "video";
   }
 
   // ===================== MP4 =====================
@@ -688,6 +1029,145 @@
     return { size: written, quality, duration: pl.duration };
   }
 
+  // Tải thẳng một file MP4 theo từng đoạn bằng header Range, ghi đúng thứ tự ra `sink`.
+  // Đoạn đầu tiên quyết định kiểu tải: máy chủ có hỗ trợ Range hay phải tải nguyên file một lượt.
+  async function downloadFile(url, sink, signal, onProgress, quality, duration) {
+    const CHUNK = 4 * 1024 * 1024;
+    const inner = new AbortController();
+    const onOuterAbort = () => inner.abort();
+    signal.addEventListener("abort", onOuterAbort);
+    const stop = inner.signal;
+    const started = performance.now();
+    let total = 0, chunks = 1, next = 1, fed = 0, bytes = 0, written = 0, feeding = Promise.resolve();
+    const results = new Map();
+    const samples = [];
+
+    const report = () => {
+      const now = performance.now();
+      samples.push([now, bytes]);
+      while (samples.length > 1 && now - samples[0][0] > 5000) samples.shift();
+      const dt = (now - samples[0][0]) / 1000;
+      const speed = dt > 0.5 ? (bytes - samples[0][1]) / dt : 0;
+      onProgress({ done: fed, total: chunks, bytes, fedBytes: bytes, written, speed, quality, est: total, elapsed: (now - started) / 1000 });
+    };
+
+    const feed = () => (feeding = feeding.then(async () => {
+      while (results.has(fed)) {
+        const data = results.get(fed);
+        results.delete(fed);
+        await sink.write(data);
+        written += data.length;
+        fed++;
+        report();
+      }
+    }));
+
+    const request = (headers) => withRetry(() => new Promise((resolve, reject) => {
+      const req = GM_xmlhttpRequest({
+        method: "GET", url, responseType: "arraybuffer", timeout: SEG_TIMEOUT,
+        headers: { Referer: location.href, ...headers },
+        onload: (r) => {
+          if (r.status >= 200 && r.status < 300) resolve(r);
+          else {
+            const e = new Error(`HTTP ${r.status}`);
+            e.status = r.status;
+            reject(e);
+          }
+        },
+        onerror: () => reject(new Error("Lỗi mạng")),
+        ontimeout: () => reject(new Error("Quá thời gian chờ")),
+      });
+      stop.addEventListener("abort", () => { try { req.abort(); } catch (_) { /* */ } reject(abortError()); });
+    }), stop);
+
+    const getRange = (i) => request({ Range: `bytes=${i * CHUNK}-${(i + 1) * CHUNK - 1}` });
+
+    const contentHeader = (r, name) => {
+      const h = typeof r.responseHeaders === "string" ? r.responseHeaders : JSON.stringify(r.responseHeaders || {});
+      return (h.match(new RegExp(`${name}["':\\s]*([^\\r\\n"',;]+)`, "i")) || [])[1] || "";
+    };
+
+    try {
+      await sink.open();
+      // Đoạn đầu tiên: xem máy chủ có hỗ trợ Range và lấy tổng kích thước.
+      let probe;
+      try {
+        probe = await getRange(0);
+      } catch (e) {
+        if (e.status !== 416) throw e;
+        probe = await request({}); // máy chủ không nhận Range: tải nguyên file
+      }
+      if (probe.status !== 206) {
+        // Máy chủ trả cả file cho request Range: chỉ có một đoạn.
+        if (/text\/html/i.test(contentHeader(probe, "content-type"))) {
+          throw new Error("Máy chủ trả về trang web thay vì file video");
+        }
+        const data0 = new Uint8Array(probe.response);
+        total = data0.length;
+        bytes = total;
+        results.set(0, data0);
+        await feed();
+      } else {
+        const m = /content-range["':\s]*bytes\s+\d+-\d+\/(\d+)/i.exec(
+          typeof probe.responseHeaders === "string" ? probe.responseHeaders : JSON.stringify(probe.responseHeaders || {}));
+        const data0 = new Uint8Array(probe.response);
+        if (!m) {
+          // Thiếu Content-Range: không biết điểm dừng, chuyển sang tải nguyên file.
+          probe = await request({});
+          const data = new Uint8Array(probe.response);
+          total = data.length;
+          bytes = total;
+          results.set(0, data);
+          await feed();
+        } else {
+          total = +m[1];
+          chunks = Math.max(1, Math.ceil(total / CHUNK));
+          bytes = data0.length;
+          results.set(0, data0);
+          await feed();
+        }
+      }
+
+      const worker = async () => {
+        while (true) {
+          if (stop.aborted) throw abortError();
+          const i = next++;
+          if (i >= chunks) return;
+          while (i - fed > MAX_AHEAD) {
+            if (stop.aborted) throw abortError();
+            await sleep(100);
+          }
+          const r = await getRange(i);
+          if (stop.aborted) throw abortError();
+          if (r.status !== 206) throw new Error("Máy chủ dừng hỗ trợ tải từng phần giữa chừng");
+          const data = new Uint8Array(r.response);
+          bytes += data.length;
+          results.set(i, data);
+          await feed();
+        }
+      };
+
+      const runs = Array.from({ length: Math.min(CONCURRENCY, Math.max(0, chunks - 1)) },
+        () => worker().catch((e) => { inner.abort(); throw e; }));
+      const settled = await Promise.allSettled(runs);
+      if (signal.aborted) throw abortError();
+      const failure = settled.find((r) => r.status === "rejected" && r.reason?.name !== "AbortError")
+        || settled.find((r) => r.status === "rejected");
+      if (failure) throw failure.reason;
+      await feed();
+      if (fed !== chunks) throw new Error(`Thiếu ${chunks - fed} đoạn của file`);
+      await sink.close();
+    } catch (e) {
+      inner.abort();
+      await feeding.catch(() => {});
+      await sink.abort();
+      throw e;
+    } finally {
+      signal.removeEventListener("abort", onOuterAbort);
+    }
+    return { size: written, quality, duration };
+  }
+
   // ===================== Giao diện =====================
 
   const CSS = `
@@ -764,7 +1244,7 @@
     root.append(el("style", {}, CSS));
     const body = el("div", { class: "body" });
     root.append(el("div", { class: "box" },
-      el("header", {}, el("b", {}, "VLXX Video Download"), el("button", { class: "x", title: "Đóng", onclick: closePanel }, "×")),
+      el("header", {}, el("b", {}, "Video Download"), el("button", { class: "x", title: "Đóng", onclick: closePanel }, "×")),
       body));
     document.documentElement.append(host);
 
@@ -774,7 +1254,7 @@
     }
     const info = readPage();
     if (!info) {
-      body.replaceChildren(el("div", {}, "Hãy mở trang một video (", el("b", {}, "/video/..."), ") rồi chọn lại lệnh này."));
+      body.replaceChildren(el("div", {}, "Hãy mở trang một video rồi chọn lại lệnh này."));
       return;
     }
     renderChoice(body, info);
@@ -789,9 +1269,9 @@
 
     let pick = null;
     if (info.servers.length > 1) {
-      pick = el("select", {}, info.servers.map((n) => {
-        const o = el("option", { value: n }, `Server #${n}`);
-        o.selected = n === info.active;
+      pick = el("select", {}, info.servers.map((s, i) => {
+        const o = el("option", { value: String(i) }, serverLabel(info, s));
+        o.selected = i === info.active;
         return o;
       }));
     }
@@ -806,14 +1286,15 @@
   }
 
   // Gọi ngay trong sự kiện bấm nút: hộp thoại chọn nơi lưu chỉ mở được khi người dùng vừa bấm.
-  function startDownload(body, info, server, canDisk) {
+  // serverIdx: chỉ số trong info.servers.
+  function startDownload(body, info, serverIdx, canDisk) {
     const base = safeName(info.fileTitle);
     const target = canDisk
       ? window.showDirectoryPicker({ id: "vlxx-video-download", mode: "readwrite" }).then((dir) => ({ dir }))
       : Promise.resolve({});
-    target.then((t) => runDownload(body, info, server, base, t), (e) => {
+    target.then((t) => runDownload(body, info, serverIdx, base, t), (e) => {
       if (e && e.name === "AbortError") return; // Người dùng bấm Huỷ ở hộp thoại
-      runDownload(body, info, server, base, {}); // Không mở được hộp thoại: lưu bằng cách tải về thông thường
+      runDownload(body, info, serverIdx, base, {}); // Không mở được hộp thoại: lưu bằng cách tải về thông thường
     });
   }
 
@@ -845,8 +1326,9 @@
     await dir.removeEntry(from);
   }
 
-  async function runDownload(body, info, server, base, target) {
+  async function runDownload(body, info, serverIdx, base, target) {
     if (!host) return;
+    const server = info.servers[serverIdx];
     const name = base + ".mp4";
     if (target.dir) {
       let exists = false;
@@ -859,24 +1341,28 @@
 
     const title = el("div", { class: "title" }, info.title);
     const bar = el("div", { class: "bar" }, el("i"));
-    const stat = el("div", { class: "muted" }, `Đang lấy link (server #${server})...`);
+    const stat = el("div", { class: "muted" }, `Đang lấy link (${serverLabel(info, server)})...`);
     const log = el("div", { class: "log" });
     const cancel = el("button", { onclick: () => ctl.abort() }, "Huỷ");
     body.replaceChildren(title, bar, stat, el("div", { class: "row" }, cancel), log);
 
     let failure = null;
     try {
-      const playlist = await resolveSource(info, server, ctl.signal);
+      const source = await resolveSource(info, server, ctl.signal);
       const sink = target.dir ? diskSink(await target.dir.getFileHandle(name + ".part", { create: true })) : memorySink(name);
-      const res = await downloadVideo(playlist, sink, ctl.signal, (p) => {
+      const onProgress = (p) => {
         bar.firstChild.style.width = `${(100 * p.done) / p.total}%`;
-        // Ước tính theo các đoạn ĐÃ GHÉP (liên tục từ đầu), không theo đoạn tải trước không theo thứ tự.
-        const est = p.done ? Math.max((p.fedBytes / p.done) * p.total, p.bytes) : 0;
+        // HLS: ước tính theo các đoạn ĐÃ GHÉP (liên tục từ đầu), không theo đoạn tải trước không theo thứ tự.
+        // File trực tiếp: downloadFile gửi sẵn tổng kích thước qua p.est.
+        const est = p.est ?? (p.done ? Math.max((p.fedBytes / p.done) * p.total, p.bytes) : 0);
         const eta = p.speed && est ? (est - p.bytes) / p.speed : NaN;
         stat.textContent = [p.quality, `${((100 * p.done) / p.total).toFixed(1)}%`,
           `${fmtBytes(p.bytes)}${est ? " / ~" + fmtBytes(est) : ""}`, p.speed ? `${fmtBytes(p.speed)}/s` : null,
           `còn ${fmtTime(eta)}`].filter(Boolean).join(" · ");
-      });
+      };
+      const res = source.kind === "file"
+        ? await downloadFile(source.url, sink, ctl.signal, onProgress, source.quality || "", source.dur || NaN)
+        : await downloadVideo(source.url, sink, ctl.signal, onProgress);
       if (target.dir) {
         await target.dir.removeEntry(name).catch(() => {}); // bản cũ (đã đồng ý ghi đè)
         await renameEntry(target.dir, name + ".part", name);
@@ -908,10 +1394,10 @@
       title.className = "title err";
       stat.textContent = "";
       log.append(el("div", { class: "err" }, `✗ ${failure.message}`));
-      const again = (n) => () => runDownload(body, info, n, base, target); // lưu vào đúng thư mục đã chọn
+      const again = (i) => () => runDownload(body, info, i, base, target); // lưu vào đúng thư mục đã chọn
       body.append(el("div", { class: "row" },
-        el("button", { class: "primary", onclick: again(server) }, "Thử lại"),
-        info.servers.filter((n) => n !== server).map((n) => el("button", { onclick: again(n) }, `Thử server #${n}`))));
+        el("button", { class: "primary", onclick: again(serverIdx) }, "Thử lại"),
+        ...info.servers.map((s, i) => i === serverIdx ? null : el("button", { onclick: again(i) }, `Thử ${serverLabel(info, s)}`))));
       return;
     }
     title.textContent = "Đã tải xong";
