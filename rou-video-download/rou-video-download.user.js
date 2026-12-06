@@ -16,6 +16,7 @@
 // @require      https://cdn.jsdelivr.net/npm/mux.js@7.1.0/dist/mux.min.js#sha256=eb088a07f954554db7c38114487b21df6d1f28c4a84d53003644e962c7567b5b
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      *
 // ==/UserScript==
 
@@ -67,10 +68,20 @@
   }
 
   function tsStart(u8) {
+    if (u8.length >= 188 && u8.length % 188 === 0 && u8[0] === 0x47 && (u8.length < 376 || u8[188] === 0x47)) return 0;
     if (u8.length > 376 && u8[0] === 0x47 && u8[188] === 0x47) return 0;
     const lim = Math.min(u8.length - 3 * 188, 65536);
     for (let i = 0; i < lim; i++) if (u8[i] === 0x47 && u8[i + 188] === 0x47 && u8[i + 376] === 0x47) return i;
     return -1;
+  }
+
+  function sniffData(u8, type) {
+    if (!u8.length) return "0 bytes";
+    const head = Array.from(u8.subarray(0, 12), (b) => b.toString(16).padStart(2, "0")).join(" ");
+    const txt = new TextDecoder().decode(u8.subarray(0, 48)).replace(/[^\x20-\x7e]/g, ".");
+    const box = u8.length >= 8 ? fourcc(u8, 4) : "";
+    const kind = (box === "ftyp" || box === "styp" || box === "moof" || box === "sidx") ? `fMP4(${box})` : (type || "unknown");
+    return `${u8.length}B, ${kind}, hex=[${head}], text="${txt}"`;
   }
 
   // ===================== Playlist =====================
@@ -114,7 +125,12 @@
       const req = GM_xmlhttpRequest({
         method: "GET", url, responseType: "arraybuffer", timeout,
         headers: { Referer: location.href },
-        onload: (r) => (r.status >= 200 && r.status < 300 ? resolve({ data: r.response, url: r.finalUrl || url })
+        onload: (r) => (r.status >= 200 && r.status < 300
+          ? resolve({
+            data: r.response || new ArrayBuffer(0),
+            url: r.finalUrl || url,
+            type: (/^content-type:\s*([^\r\n;]+)/im.exec(r.responseHeaders || "")?.[1] || "").trim(),
+          })
           : reject(new Error(`HTTP ${r.status}`))),
         onerror: () => reject(new Error("Lỗi mạng")),
         ontimeout: () => reject(new Error("Quá thời gian chờ")),
@@ -137,7 +153,7 @@
         const r = await fetch(url, { signal: ctl.signal, credentials: "same-origin" });
         if (r.status === 401 || r.status === 403) throw httpError(r.status);
         if (!r.ok) throw httpError(r.status);
-        return { data: await r.arrayBuffer(), url: r.url };
+        return { data: await r.arrayBuffer(), url: r.url, type: (r.headers.get("content-type") || "").split(";")[0].trim() };
       } catch (e) {
         if (signal?.aborted) throw abortError();
         // TypeError = bị CORS chặn (thường gặp ở tên miền phụ): thử lại bằng GM_xmlhttpRequest.
@@ -166,9 +182,9 @@
       try {
         return await fn();
       } catch (e) {
-        if (e.name === "AbortError" || e.status === 404) throw e;
+        if (e.name === "AbortError" || e.status === 404 || e.noRetry) throw e;
         last = e;
-        await sleep(1000 * (i + 1));
+        if (i < RETRIES) await sleep(1000 * (i + 1));
       }
     }
     throw last;
@@ -641,7 +657,13 @@
     let parts = [], offsets = [], size = 0;
     return {
       async open() {},
-      async write(u8) { parts.push(u8); offsets.push(size); size += u8.length; },
+      async write(u8) {
+        if (size + u8.length >= 2 * 1024 * 1024 * 1024) {
+          parts = []; offsets = [];
+          throw new Error("File >= 2 GB không thể tải qua Blob URL của trình duyệt (lỗi mạng giả). Hãy dùng Chrome/Edge hỗ trợ chọn nơi lưu trực tiếp ra đĩa.");
+        }
+        parts.push(u8); offsets.push(size); size += u8.length;
+      },
       async writeAt(position, u8) {
         // Phần cần ghi đè luôn nằm gọn trong một lần ghi trước đó (đầu mdat được ghi riêng).
         const i = offsets.findIndex((o, k) => position >= o && position + u8.length <= o + parts[k].length);
@@ -742,7 +764,13 @@
           const r = await getBytes(segs[i].url, stop);
           const raw = await unwrapPng(r.data);
           const start = tsStart(raw);
-          if (start < 0) throw new Error(`Đoạn ${i + 1} không phải video`);
+          if (start < 0) {
+            const info = sniffData(raw, r.type);
+            console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}): ${info}`);
+            const err = new Error(`Đoạn ${i + 1} không phải video (${info})`);
+            if (info.includes("fMP4(")) err.noRetry = true;
+            throw err;
+          }
           bytes += r.data.byteLength;
           sizes[i] = r.data.byteLength;
           return start ? raw.subarray(start) : raw;
@@ -915,7 +943,7 @@
       }));
     }
     const count = () => (isSeries ? boxes.filter((b) => b.checked).length : 1);
-    const canDisk = typeof window.showSaveFilePicker === "function";
+    const canDisk = !!getFsWin();
     const note = el("div", { class: "note" });
     const go = el("button", { class: "primary" });
     const setGo = () => {
@@ -925,7 +953,7 @@
       note.textContent = canDisk
         ? (n > 1 ? "Chọn một thư mục, các tập được ghi thẳng ra đĩa trong lúc tải."
           : "Chọn nơi lưu, file được ghi thẳng ra đĩa trong lúc tải.")
-        : "Trình duyệt này không ghi thẳng ra đĩa được: video được giữ trong RAM rồi mới lưu, video rất dài có thể tốn nhiều RAM."
+        : "Trình duyệt này không ghi thẳng ra đĩa được: video được giữ trong RAM rồi mới lưu (giới hạn < 2 GB với Blob URL, video lớn hơn sẽ lỗi khi lưu)."
           + (n > 1 ? " Mỗi tập là một lượt tải về riêng: nếu trình duyệt hỏi có cho trang tải nhiều file không, hãy chọn Cho phép, nếu không các tập sau sẽ bị chặn." : "");
     };
     boxes.forEach((b) => b.addEventListener("change", setGo));
@@ -942,13 +970,19 @@
     body.replaceChildren(...[head, list, tools, el("div", { class: "row" }, go), note].filter(Boolean));
   }
 
+  function getFsWin() {
+    if (typeof unsafeWindow !== "undefined" && typeof unsafeWindow.showSaveFilePicker === "function") return unsafeWindow;
+    return typeof window.showSaveFilePicker === "function" ? window : null;
+  }
+
   // Gọi ngay trong sự kiện bấm nút: hộp thoại chọn nơi lưu chỉ mở được khi người dùng vừa bấm.
   function startDownload(body, picked, canDisk) {
+    const fsWin = canDisk ? getFsWin() : null;
     let target;
-    if (canDisk) {
-      target = picked.length > 1
-        ? window.showDirectoryPicker({ id: "rou-video-download", mode: "readwrite" }).then((dir) => ({ dir }))
-        : window.showSaveFilePicker({
+    if (fsWin) {
+      target = picked.length > 1 && typeof fsWin.showDirectoryPicker === "function"
+        ? fsWin.showDirectoryPicker({ id: "rou-video-download", mode: "readwrite" }).then((dir) => ({ dir }))
+        : fsWin.showSaveFilePicker({
           id: "rou-video-download",
           suggestedName: safeName(picked[0].title) + ".mp4",
           types: [{ description: "Video MP4", accept: { "video/mp4": [".mp4"] } }],
@@ -956,6 +990,7 @@
     } else target = Promise.resolve({});
     target.then((t) => runQueue(body, picked, t), (e) => {
       if (e && e.name === "AbortError") return; // Người dùng bấm Huỷ ở hộp thoại
+      console.warn("[rou-video-download] Không mở được hộp thoại lưu trực tiếp:", e);
       runQueue(body, picked, {}); // Không mở được hộp thoại: lưu bằng cách tải về thông thường
     });
   }
