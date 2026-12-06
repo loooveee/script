@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rou Video Download
 // @namespace    https://github.com/loooveee
-// @version      1.0.3
+// @version      1.0.4
 // @description  Tải video và phim bộ trên rou.video thành file MP4 (chất lượng cao nhất), ngay trong trình duyệt.
 // @author       loooveee
 // @homepageURL  https://github.com/maestroqn/script/tree/fix/ts-start-and-diagnostics/rou-video-download
@@ -763,8 +763,10 @@
     // Ghép các đoạn đã tải theo đúng thứ tự.
     const feed = () => (feeding = feeding.then(async () => {
       while (fed < segs.length && results[fed]) {
-        tm.push(results[fed]);
-        tm.flush();
+        if (results[fed].length) {
+          tm.push(results[fed]);
+          tm.flush();
+        }
         results[fed] = null;
         fedBytes += sizes[fed];
         fed++;
@@ -811,6 +813,9 @@
       }
     };
 
+    const skippedSegs = [];
+    const maxSkip = segs.length >= 20 ? Math.min(5, Math.floor(segs.length * 0.05)) : 0;
+
     const worker = async () => {
       while (true) {
         if (stop.aborted) throw abortError();
@@ -820,40 +825,52 @@
           if (stop.aborted) throw abortError();
           await sleep(100);
         }
-        const ts = await withRetry(async () => {
-          const gen = playlistGen;
-          let r;
-          try {
-            r = await getBytes(segs[i].url, stop);
-          } catch (e) {
-            if (e.status === 403) {
-              console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}):`, e);
-              e.message = `Đoạn ${i + 1}: ${e.message}`;
-              await refreshPlaylist(gen, i, e);
+        let ts;
+        try {
+          ts = await withRetry(async () => {
+            const gen = playlistGen;
+            let r;
+            try {
+              r = await getBytes(segs[i].url, stop);
+            } catch (e) {
+              if (e.status === 403) {
+                console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}):`, e);
+                e.message = `Đoạn ${i + 1}: ${e.message}`;
+                await refreshPlaylist(gen, i, e);
+              }
+              throw e;
             }
-            throw e;
-          }
-          const raw = await unwrapPng(r.data);
-          const start = tsStart(raw);
-          if (start < 0) {
-            const htmlStatus = detectHtmlHttpError(raw);
-            if (htmlStatus) {
-              const err = httpError(htmlStatus);
-              console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}): HTML ${htmlStatus}`);
-              err.message = `Đoạn ${i + 1}: ${err.message}`;
-              if (htmlStatus === 403) await refreshPlaylist(gen, i, err);
+            const raw = await unwrapPng(r.data);
+            const start = tsStart(raw);
+            if (start < 0) {
+              const htmlStatus = detectHtmlHttpError(raw);
+              if (htmlStatus) {
+                const err = httpError(htmlStatus);
+                console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}): HTML ${htmlStatus}`);
+                err.message = `Đoạn ${i + 1}: ${err.message}`;
+                if (htmlStatus === 403) await refreshPlaylist(gen, i, err);
+                throw err;
+              }
+              const info = sniffData(raw, r.type);
+              console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}): ${info}`);
+              const err = new Error(`Đoạn ${i + 1} không phải video (${info})`);
+              if (info.includes("fMP4(")) err.noRetry = true;
               throw err;
             }
-            const info = sniffData(raw, r.type);
-            console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}): ${info}`);
-            const err = new Error(`Đoạn ${i + 1} không phải video (${info})`);
-            if (info.includes("fMP4(")) err.noRetry = true;
-            throw err;
+            bytes += r.data.byteLength;
+            sizes[i] = r.data.byteLength;
+            return start ? raw.subarray(start) : raw;
+          }, stop);
+        } catch (e) {
+          if ((e.status === 403 || e.status === 404) && bytes > 0 && skippedSegs.length < maxSkip) {
+            console.warn(`[rou-video-download] Bỏ qua đoạn ${i + 1} (${e.message})`);
+            skippedSegs.push(i + 1);
+            sizes[i] = 0;
+            ts = new Uint8Array(0);
+          } else {
+            throw e;
           }
-          bytes += r.data.byteLength;
-          sizes[i] = r.data.byteLength;
-          return start ? raw.subarray(start) : raw;
-        }, stop);
+        }
         if (stop.aborted) throw abortError();
         results[i] = ts;
         await feed();
@@ -882,7 +899,7 @@
     } finally {
       signal.removeEventListener("abort", onOuterAbort);
     }
-    return { size: written, quality, duration: pl.duration };
+    return { size: written, quality, duration: pl.duration, skipped: skippedSegs };
   }
 
   // ===================== Giao diện =====================
@@ -1125,7 +1142,8 @@
         ok++;
         bar.className = "bar ok";
         bar.firstChild.style.width = "100%";
-        log.append(el("div", { class: "ok" }, `✓ ${name} · ${fmtBytes(res.size)}` + (res.quality ? ` · ${res.quality}` : "")));
+        const skipNote = res.skipped?.length ? ` · bỏ qua ${res.skipped.length} đoạn lỗi (${res.skipped.join(", ")})` : "";
+        log.append(el("div", { class: "ok" }, `✓ ${name} · ${fmtBytes(res.size)}` + (res.quality ? ` · ${res.quality}` : "") + skipNote));
       } catch (e) {
         if (e.name === "AbortError") break;
         failed.push(it);
