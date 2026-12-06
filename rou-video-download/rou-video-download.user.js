@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rou Video Download
 // @namespace    https://github.com/loooveee
-// @version      1.0.2
+// @version      1.0.3
 // @description  Tải video và phim bộ trên rou.video thành file MP4 (chất lượng cao nhất), ngay trong trình duyệt.
 // @author       loooveee
 // @homepageURL  https://github.com/maestroqn/script/tree/fix/ts-start-and-diagnostics/rou-video-download
@@ -154,7 +154,8 @@
   }
 
   async function getBytes(url, signal, timeout = SEG_TIMEOUT) {
-    if (!useGM) {
+    const sameOrigin = url.startsWith(location.origin + "/");
+    if (!useGM || sameOrigin) {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), timeout);
       const onAbort = () => ctl.abort();
@@ -699,13 +700,23 @@
   // Tải một video: lấy playlist, tải các đoạn song song, ghép theo thứ tự rồi ghi ra `sink`.
   async function downloadVideo(origin, vid, sink, signal, onProgress) {
     const fetchPlaylist = async (sig) => {
-      let { data, url } = await withRetry(() => getBytes(`${origin}/api/hls/${vid}`, sig), sig);
+      let { data, url } = await withRetry(() => getBytes(`${origin}/api/hls/${vid}`, sig), sig)
+        .catch((e) => {
+          console.error(`[rou-video-download] Playlist (${origin}/api/hls/${vid}):`, e);
+          e.message = `Playlist: ${e.message}`;
+          throw e;
+        });
       let pl = parseM3u8(new TextDecoder().decode(await unwrapPng(data)), url);
       let quality = "";
       if (pl.variants.length) {
         const best = pl.variants[0];
         quality = best.h ? `${resLabel(best.w, best.h)} · cao nhất trong ${pl.variants.length} bản` : "";
-        ({ data, url } = await withRetry(() => getBytes(best.url, sig), sig));
+        ({ data, url } = await withRetry(() => getBytes(best.url, sig), sig)
+          .catch((e) => {
+            console.error(`[rou-video-download] Playlist variant (${best.url}):`, e);
+            e.message = `Playlist: ${e.message}`;
+            throw e;
+          }));
         pl = parseM3u8(new TextDecoder().decode(await unwrapPng(data)), url);
       }
       return { pl, quality };
@@ -769,13 +780,14 @@
     let playlistGen = 0, refreshes = 0, refreshing = null;
     // Link đoạn video trong playlist có chữ ký hết hạn theo thời gian: khi gặp 403, lấy lại playlist mới
     // (gom nhiều luồng lỗi cùng lúc vào một lần gọi) và cập nhật URL cho các đoạn còn lại.
-    const refreshPlaylist = async (seenGen, cause) => {
+    const refreshPlaylist = async (seenGen, idx, cause) => {
       if (playlistGen !== seenGen) return;
       if (refreshing) return refreshing;
       if (refreshes >= 3) {
         cause.noRetry = true;
         throw cause;
       }
+      const prevUrl = segs[idx].url;
       refreshing = (async () => {
         refreshes++;
         try {
@@ -792,6 +804,10 @@
         await refreshing;
       } finally {
         refreshing = null;
+      }
+      if (segs[idx].url === prevUrl) {
+        cause.noRetry = true;
+        throw cause;
       }
     };
 
@@ -810,7 +826,11 @@
           try {
             r = await getBytes(segs[i].url, stop);
           } catch (e) {
-            if (e.status === 403) await refreshPlaylist(gen, e);
+            if (e.status === 403) {
+              console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}):`, e);
+              e.message = `Đoạn ${i + 1}: ${e.message}`;
+              await refreshPlaylist(gen, i, e);
+            }
             throw e;
           }
           const raw = await unwrapPng(r.data);
@@ -819,7 +839,9 @@
             const htmlStatus = detectHtmlHttpError(raw);
             if (htmlStatus) {
               const err = httpError(htmlStatus);
-              if (htmlStatus === 403) await refreshPlaylist(gen, err);
+              console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}): HTML ${htmlStatus}`);
+              err.message = `Đoạn ${i + 1}: ${err.message}`;
+              if (htmlStatus === 403) await refreshPlaylist(gen, i, err);
               throw err;
             }
             const info = sniffData(raw, r.type);
