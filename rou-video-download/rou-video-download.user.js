@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         Rou Video Download
 // @namespace    https://github.com/loooveee
-// @version      1.0.1
+// @version      1.0.2
 // @description  Tải video và phim bộ trên rou.video thành file MP4 (chất lượng cao nhất), ngay trong trình duyệt.
 // @author       loooveee
-// @homepageURL  https://github.com/loooveee/script/tree/main/rou-video-download
-// @supportURL   https://github.com/loooveee/script/issues
-// @downloadURL  https://raw.githubusercontent.com/loooveee/script/main/rou-video-download/rou-video-download.user.js
-// @updateURL    https://raw.githubusercontent.com/loooveee/script/main/rou-video-download/rou-video-download.user.js
+// @homepageURL  https://github.com/maestroqn/script/tree/fix/ts-start-and-diagnostics/rou-video-download
+// @supportURL   https://github.com/maestroqn/script/issues
+// @downloadURL  https://raw.githubusercontent.com/maestroqn/script/fix/ts-start-and-diagnostics/rou-video-download/rou-video-download.user.js
+// @updateURL    https://raw.githubusercontent.com/maestroqn/script/fix/ts-start-and-diagnostics/rou-video-download/rou-video-download.user.js
 // @match        *://rou.video/*
 // @match        *://*.rou.video/*
 // @include      /^https?:\/\/(www\.)?rouv[a-z][0-9]+\.xyz\//
@@ -75,6 +75,16 @@
     return -1;
   }
 
+  // Nhiều CDN trả trang lỗi HTML (ví dụ 403 Forbidden của nginx) kèm HTTP 200 và Content-Type: image/png.
+  function detectHtmlHttpError(u8) {
+    if (u8.length === 0 || u8.length > 4096) return 0;
+    const text = new TextDecoder().decode(u8).trimStart();
+    if (!/^(?:<!doctype\s+html|<html)\b/i.test(text)) return 0;
+    const m = /<title>\s*(401|403|404|429|500|502|503|504)\b/i.exec(text)
+      || /\b(403\s+Forbidden|401\s+Unauthorized|404\s+Not\s+Found)\b/i.exec(text);
+    return m ? parseInt(m[1], 10) : 0;
+  }
+
   function sniffData(u8, type) {
     if (!u8.length) return "0 bytes";
     const head = Array.from(u8.subarray(0, 12), (b) => b.toString(16).padStart(2, "0")).join(" ");
@@ -131,7 +141,7 @@
             url: r.finalUrl || url,
             type: (/^content-type:\s*([^\r\n;]+)/im.exec(r.responseHeaders || "")?.[1] || "").trim(),
           })
-          : reject(new Error(`HTTP ${r.status}`))),
+          : reject(httpError(r.status))),
         onerror: () => reject(new Error("Lỗi mạng")),
         ontimeout: () => reject(new Error("Quá thời gian chờ")),
       });
@@ -688,15 +698,20 @@
 
   // Tải một video: lấy playlist, tải các đoạn song song, ghép theo thứ tự rồi ghi ra `sink`.
   async function downloadVideo(origin, vid, sink, signal, onProgress) {
-    let { data, url } = await withRetry(() => getBytes(`${origin}/api/hls/${vid}`, signal), signal);
-    let pl = parseM3u8(new TextDecoder().decode(await unwrapPng(data)), url);
-    let quality = "";
-    if (pl.variants.length) {
-      const best = pl.variants[0];
-      quality = best.h ? `${resLabel(best.w, best.h)} · cao nhất trong ${pl.variants.length} bản` : "";
-      ({ data, url } = await withRetry(() => getBytes(best.url, signal), signal));
-      pl = parseM3u8(new TextDecoder().decode(await unwrapPng(data)), url);
-    }
+    const fetchPlaylist = async (sig) => {
+      let { data, url } = await withRetry(() => getBytes(`${origin}/api/hls/${vid}`, sig), sig);
+      let pl = parseM3u8(new TextDecoder().decode(await unwrapPng(data)), url);
+      let quality = "";
+      if (pl.variants.length) {
+        const best = pl.variants[0];
+        quality = best.h ? `${resLabel(best.w, best.h)} · cao nhất trong ${pl.variants.length} bản` : "";
+        ({ data, url } = await withRetry(() => getBytes(best.url, sig), sig));
+        pl = parseM3u8(new TextDecoder().decode(await unwrapPng(data)), url);
+      }
+      return { pl, quality };
+    };
+
+    let { pl, quality } = await fetchPlaylist(signal);
     const segs = pl.segments;
     if (!segs.length) throw new Error("Playlist không có đoạn video nào");
 
@@ -751,6 +766,35 @@
       }
     }));
 
+    let playlistGen = 0, refreshes = 0, refreshing = null;
+    // Link đoạn video trong playlist có chữ ký hết hạn theo thời gian: khi gặp 403, lấy lại playlist mới
+    // (gom nhiều luồng lỗi cùng lúc vào một lần gọi) và cập nhật URL cho các đoạn còn lại.
+    const refreshPlaylist = async (seenGen, cause) => {
+      if (playlistGen !== seenGen) return;
+      if (refreshing) return refreshing;
+      if (refreshes >= 3) {
+        cause.noRetry = true;
+        throw cause;
+      }
+      refreshing = (async () => {
+        refreshes++;
+        try {
+          const { pl: fresh } = await fetchPlaylist(stop);
+          const n = Math.min(segs.length, fresh.segments.length);
+          for (let k = fed; k < n; k++) segs[k].url = fresh.segments[k].url;
+          playlistGen++;
+        } catch (e) {
+          if (e.status === 401 || e.status === 403) e.noRetry = true;
+          throw e;
+        }
+      })();
+      try {
+        await refreshing;
+      } finally {
+        refreshing = null;
+      }
+    };
+
     const worker = async () => {
       while (true) {
         if (stop.aborted) throw abortError();
@@ -761,10 +805,23 @@
           await sleep(100);
         }
         const ts = await withRetry(async () => {
-          const r = await getBytes(segs[i].url, stop);
+          const gen = playlistGen;
+          let r;
+          try {
+            r = await getBytes(segs[i].url, stop);
+          } catch (e) {
+            if (e.status === 403) await refreshPlaylist(gen, e);
+            throw e;
+          }
           const raw = await unwrapPng(r.data);
           const start = tsStart(raw);
           if (start < 0) {
+            const htmlStatus = detectHtmlHttpError(raw);
+            if (htmlStatus) {
+              const err = httpError(htmlStatus);
+              if (htmlStatus === 403) await refreshPlaylist(gen, err);
+              throw err;
+            }
             const info = sniffData(raw, r.type);
             console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}): ${info}`);
             const err = new Error(`Đoạn ${i + 1} không phải video (${info})`);
