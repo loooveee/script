@@ -1,32 +1,31 @@
 // ==UserScript==
 // @name         QMHv3 HLS Player & VIP Bypass
 // @namespace    http://tampermonkey.net/
-// @version      1.0
+// @version      1.1
 // @description  Bypass VIP/limit on qmhv3.lat — intercepts the HLS resolve call and replaces the player
 // @match        https://qmhv3.lat/*
-// @include      /^https:\/\/qm.*\/.*$/
 // @grant        none
-// @allFrames    true
-// @require      https://cdn.jsdelivr.net/npm/hls.js@1.6.13/dist/hls.min.js
 // @run-at       document-start
+// @require      https://cdn.jsdelivr.net/npm/hls.js@1.6.13/dist/hls.min.js
 // ==/UserScript==
 
 (function () {
   'use strict';
 
   // ── Constants ───────────────────────────────────────────────────────────────
-  const RESOLVE_PATH   = '/api/v1/upload/video-hls/resolve';  // POST {token, hash} → {success, data:{url}}
-  const ACCESS_KEY     = 'access_token';                       // localStorage key for JWT
-  const MESSAGE_TYPE   = 'QMHV3_RESOLVED_HLS';
-  const isTopFrame     = window === window.top;
+  const RESOLVE_PATH = '/api/v1/upload/video-hls/resolve';
+  const ACCESS_KEY   = 'access_token';
+  const MESSAGE_TYPE = 'QMHV3_RESOLVED_HLS';
+  const isTopFrame   = window === window.top;
 
-  let currentPlaylistUrl  = null;
-  let playerCleanup       = null;
-  let mountTimer          = null;
-  let mountGeneration     = 0;
-  let playerObserver      = null;
-  let playerPortal        = null;
+  let currentPlaylistUrl    = null;
+  let playerCleanup         = null;
+  let mountTimer            = null;
+  let mountGeneration       = 0;
+  let playerObserver        = null;
+  let playerPortal          = null;
   let portalPositionCleanup = null;
+  let hlsInstance           = null;   // track active HLS instance to guard against spurious remounts
 
   // ── Boot ─────────────────────────────────────────────────────────────────────
   installFetchInterceptor();
@@ -37,16 +36,14 @@
     patchVipGates();
   }
 
-  // ── Fetch interceptor: catch the resolve call ─────────────────────────────
+  // ── Fetch interceptor ────────────────────────────────────────────────────────
   function installFetchInterceptor() {
     if (window.__qmhv3FetchInstalled) return;
     window.__qmhv3FetchInstalled = true;
-
     const _fetch = window.fetch.bind(window);
     window.fetch = async function (...args) {
       const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
       const response = await _fetch(...args);
-
       if (url.includes(RESOLVE_PATH) && response.ok) {
         response.clone().json().then(payload => {
           const playlistUrl = payload?.data?.url;
@@ -55,22 +52,19 @@
           }
         }).catch(() => {});
       }
-
       return response;
     };
   }
 
-  // ── XHR interceptor: axios uses XHR internally ───────────────────────────
+  // ── XHR interceptor ──────────────────────────────────────────────────────────
   function installXhrInterceptor() {
     if (window.__qmhv3XhrInstalled) return;
     window.__qmhv3XhrInstalled = true;
-
     const _open = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url, ...rest) {
       this._qmhUrl = url;
       return _open.apply(this, [method, url, ...rest]);
     };
-
     const _send = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function (...args) {
       if ((this._qmhUrl || '').includes(RESOLVE_PATH)) {
@@ -89,17 +83,21 @@
     };
   }
 
-  // ── Receive resolved playlist URL ────────────────────────────────────────
+  // ── Receive resolved playlist URL ─────────────────────────────────────────────
   function handleResolvedPlaylist(event) {
     if (!isTopFrame) return;
     if (event.data?.type !== MESSAGE_TYPE || typeof event.data.playlistUrl !== 'string') return;
-    currentPlaylistUrl = event.data.playlistUrl;
+    const newUrl = event.data.playlistUrl;
+
+    // FIX: skip remount if same URL and HLS is actively running — the site re-calls
+    // resolve for token refresh / quality pings, which was restarting playback every time.
+    if (newUrl === currentPlaylistUrl && playerPortal?.isConnected && hlsInstance) return;
+
+    currentPlaylistUrl = newUrl;
     scheduleMount(600);
   }
 
-  // ── VIP/login gate bypass ────────────────────────────────────────────────
-  // Removes DOM overlays that ask you to log in or upgrade to VIP,
-  // and also auto-triggers the resolve call when it detects a VIP-only video.
+  // ── VIP/login gate bypass ─────────────────────────────────────────────────────
   function patchVipGates() {
     const GATE_TEXTS = [
       'đăng nhập', 'đăng ký', 'login', 'sign in',
@@ -108,7 +106,12 @@
     ];
 
     function removeGates() {
-      document.querySelectorAll('*').forEach(el => {
+      // FIX: target only plausible overlay containers instead of querySelectorAll('*'),
+      // which ran getComputedStyle on every element on every DOM mutation.
+      const candidates = document.querySelectorAll(
+        'body > div, [class*="modal"], [class*="overlay"], [class*="popup"], [class*="gate"], [class*="lock"], [class*="dialog"]'
+      );
+      candidates.forEach(el => {
         if (el.children.length > 8) return;
         const txt = (el.innerText || '').toLowerCase();
         if (!GATE_TEXTS.some(g => txt.includes(g))) return;
@@ -124,26 +127,30 @@
         .observe(document.body, { childList: true, subtree: true });
     });
 
-    // Also patch localStorage so is_vip checks in React state see true
+    // Patch localStorage so is_vip checks in React state see true
     const _getItem = Storage.prototype.getItem;
     Storage.prototype.getItem = function (key) {
       const val = _getItem.call(this, key);
-      // Don't touch access_token — the site needs the real one
       if (key === ACCESS_KEY) return val;
-      // Spoof any stored user data to claim VIP
       if (val) {
         try {
           const obj = JSON.parse(val);
-          if (obj && typeof obj === 'object' && 'is_vip' in obj)   obj.is_vip   = true;
-          if (obj && typeof obj === 'object' && 'watch_type' in obj) obj.watch_type = 'free';
-          return JSON.stringify(obj);
+          if (obj && typeof obj === 'object') {
+            let modified = false;
+            if ('is_vip' in obj)     { obj.is_vip     = true;   modified = true; }
+            if ('watch_type' in obj) { obj.watch_type = 'free'; modified = true; }
+            // FIX: only return re-serialized JSON when something actually changed;
+            // previously it returned JSON.stringify(obj) for every parseable value,
+            // silently altering numbers/formatting for unrelated keys.
+            if (modified) return JSON.stringify(obj);
+          }
         } catch (_) {}
       }
       return val;
     };
   }
 
-  // ── SPA navigation reset ─────────────────────────────────────────────────
+  // ── SPA navigation reset ──────────────────────────────────────────────────────
   function watchNavigation() {
     let lastUrl = location.href;
 
@@ -152,22 +159,25 @@
       lastUrl = location.href;
       clearTimeout(mountTimer);
       currentPlaylistUrl = null;
-      playerCleanup?.();       playerCleanup = null;
+      hlsInstance        = null;
+      playerCleanup?.();         playerCleanup = null;
       portalPositionCleanup?.(); portalPositionCleanup = null;
       playerObserver?.disconnect(); playerObserver = null;
-      playerPortal?.remove();   playerPortal = null;
+      playerPortal?.remove();    playerPortal = null;
       mountGeneration++;
     }
 
     const _push    = history.pushState.bind(history);
     const _replace = history.replaceState.bind(history);
-    history.pushState    = (...a) => { _push(...a);    onUrlChange(); };
-    history.replaceState = (...a) => { _replace(...a); onUrlChange(); };
+    // FIX: use setTimeout(0) so the URL is updated before we read location.href.
+    // Also removed setInterval(onUrlChange, 300) — the hooks below + popstate
+    // cover all SPA navigation without polling.
+    history.pushState    = (...a) => { _push(...a);    setTimeout(onUrlChange, 0); };
+    history.replaceState = (...a) => { _replace(...a); setTimeout(onUrlChange, 0); };
     window.addEventListener('popstate', onUrlChange);
-    setInterval(onUrlChange, 300);
   }
 
-  // ── Mount scheduling ─────────────────────────────────────────────────────
+  // ── Mount scheduling ──────────────────────────────────────────────────────────
   function scheduleMount(delay) {
     clearTimeout(mountTimer);
     mountTimer = setTimeout(async () => {
@@ -183,27 +193,28 @@
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
   }
 
-  // ── Player mount ─────────────────────────────────────────────────────────
+  // ── Player mount ──────────────────────────────────────────────────────────────
   async function mountPlayer(playlistUrl) {
     const surface = findPlayerSurface();
     if (!surface) return;
     const generation = ++mountGeneration;
 
-    // Reuse existing portal if same URL
     const existing = document.getElementById('qmhv3-hls-player');
     if (existing?.dataset.playlistUrl === playlistUrl) {
       portalPositionCleanup?.();
       portalPositionCleanup = positionPortal(existing, surface);
-      watchSurface(surface);
+      // FIX: only set up observer if one isn't already running; previously watchSurface()
+      // was called here on every resolve response, disconnecting and recreating the
+      // observer repeatedly, leaving windows where portal removal went undetected.
+      if (!playerObserver) watchSurface(surface);
       return;
     }
 
-    // Destroy previous
     playerCleanup?.();         playerCleanup = null;
     portalPositionCleanup?.(); portalPositionCleanup = null;
     playerPortal?.remove();    playerPortal = null;
+    hlsInstance = null;
 
-    // Build player UI
     const wrapper = document.createElement('div');
     wrapper.id = 'qmhv3-hls-player';
     wrapper.dataset.playlistUrl = playlistUrl;
@@ -249,14 +260,18 @@
 
     const cleanup = await startHls(video, playlistUrl, status);
     if (generation !== mountGeneration || !wrapper.isConnected) { cleanup(); return; }
-    playerCleanup = () => { cleanup(); video.pause(); video.removeAttribute('src'); video.load(); };
+    playerCleanup = () => {
+      hlsInstance = null;
+      cleanup();
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    };
   }
 
   function findPlayerSurface() {
-    // Look for the video player section
     const section = document.querySelector('section[aria-label="Video player"], [class*="video-player"], [class*="player-container"], [class*="watch-player"]');
     if (section) return section.firstElementChild || section;
-    // Fallback: any existing iframe embed
     const frame = document.querySelector('iframe[src*="embed"], iframe[src*="player"]');
     return frame?.parentElement || null;
   }
@@ -288,34 +303,54 @@
 
   function watchSurface(surface) {
     playerObserver?.disconnect();
+    let debounceTimer = null;
     playerObserver = new MutationObserver(() => {
-      if (!playerPortal?.isConnected) {
-        if (currentPlaylistUrl) scheduleMount(100);
-        return;
-      }
-      if (!surface.isConnected) {
-        const s = findPlayerSurface();
-        if (s) { portalPositionCleanup?.(); portalPositionCleanup = positionPortal(playerPortal, s); watchSurface(s); }
-      }
+      // FIX: debounce so rapid-fire DOM mutations (HLS.js internal changes, React re-renders)
+      // don't immediately call scheduleMount and restart playback.
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (!playerPortal?.isConnected) {
+          if (currentPlaylistUrl) scheduleMount(300);
+          return;
+        }
+        if (!surface.isConnected) {
+          const s = findPlayerSurface();
+          if (s) {
+            portalPositionCleanup?.();
+            portalPositionCleanup = positionPortal(playerPortal, s);
+            watchSurface(s);
+          }
+        }
+      }, 300);
     });
     playerObserver.observe(document.body, { childList: true, subtree: true });
   }
 
-  // ── HLS playback ─────────────────────────────────────────────────────────
+  // ── HLS playback ──────────────────────────────────────────────────────────────
   async function startHls(video, playlistUrl, status) {
     if (typeof Hls !== 'undefined' && Hls.isSupported()) {
-      const hls = new Hls({ enableWorker: false });
+      const hls = new Hls({
+        enableWorker: false,
+        // FIX: HLS.js was not sending cookies/auth with segment and key requests.
+        // After the browser's initial buffer (a few seconds) the server rejected
+        // unauthenticated segment fetches → fatal network error → hls.startLoad()
+        // → playback restarted from the beginning. Both xhrSetup and fetchSetup are
+        // set because HLS.js v1.x uses the Fetch API when available.
+        xhrSetup: (xhr) => { xhr.withCredentials = true; },
+        fetchSetup: (ctx, init) => new Request(ctx.url, { ...init, credentials: 'include' }),
+      });
+      hlsInstance = hls;
       hls.attachMedia(video);
       hls.on(Hls.Events.MEDIA_ATTACHED,  () => hls.loadSource(playlistUrl));
       hls.on(Hls.Events.MANIFEST_PARSED, () => { status.textContent = '▶ Ready'; video.play().catch(() => {}); });
       hls.on(Hls.Events.ERROR, (_, d) => {
         if (!d.fatal) return;
         status.textContent = `Error: ${d.details}`;
-        if (d.type === Hls.ErrorTypes.NETWORK_ERROR)      hls.startLoad();
-        else if (d.type === Hls.ErrorTypes.MEDIA_ERROR)   hls.recoverMediaError();
-        else                                               hls.destroy();
+        if (d.type === Hls.ErrorTypes.NETWORK_ERROR)    hls.startLoad();
+        else if (d.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        else { hlsInstance = null; hls.destroy(); }
       });
-      return () => hls.destroy();
+      return () => { hlsInstance = null; hls.destroy(); };
     }
     if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = playlistUrl;
@@ -327,20 +362,25 @@
     return () => {};
   }
 
-  // ── Download ─────────────────────────────────────────────────────────────
+  // ── Download ──────────────────────────────────────────────────────────────────
   async function downloadVideo(playlistUrl, btn, status) {
     btn.disabled = true;
     btn.style.cursor = 'wait';
     try {
       status.textContent = 'Reading playlist…';
-      const text = await fetch(playlistUrl, { credentials: 'include' }).then(r => r.text());
+      // FIX: check r.ok so a 403/404 error page isn't silently parsed as a playlist
+      const pr = await fetch(playlistUrl, { credentials: 'include' });
+      if (!pr.ok) throw new Error(`Playlist fetch failed: HTTP ${pr.status}`);
+      const text = await pr.text();
       const { segments, keyUrl, iv, mediaSequence } = parseM3u8(text, playlistUrl);
       if (!segments.length) throw new Error('No segments found');
 
       let cryptoKey = null;
       if (keyUrl) {
         status.textContent = 'Loading key…';
-        const keyBytes = new Uint8Array(await fetch(keyUrl, { credentials: 'include' }).then(r => r.arrayBuffer()));
+        const kr = await fetch(keyUrl, { credentials: 'include' });
+        if (!kr.ok) throw new Error(`Key fetch failed: HTTP ${kr.status}`);
+        const keyBytes = new Uint8Array(await kr.arrayBuffer());
         cryptoKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
       }
 
@@ -351,7 +391,7 @@
           const i = next++;
           let buf = await fetchWithRetry(segments[i]);
           if (cryptoKey) {
-            const ivBytes = new Uint8Array(iv || seqIv(mediaSequence + i));
+            const ivBytes = iv || seqIv(mediaSequence + i);
             buf = await crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivBytes }, cryptoKey, buf);
           }
           parts[i] = buf;
@@ -376,15 +416,27 @@
 
   function parseM3u8(text, base) {
     const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    const segments = [], iv = null;
-    let keyUrl = null, mediaSequence = 0;
+    const segments = [];
+    let keyUrl = null, iv = null, mediaSequence = 0;
     for (const line of lines) {
-      if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) mediaSequence = +line.split(':')[1] || 0;
-      else if (line.startsWith('#EXT-X-KEY:')) {
-        const method = line.match(/METHOD=([^,]+)/)?.[1];
+      if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        mediaSequence = +line.split(':')[1] || 0;
+      } else if (line.startsWith('#EXT-X-KEY:')) {
+        const method = line.match(/METHOD=([^,\s]+)/)?.[1];
         const uri    = line.match(/URI="([^"]+)"/)?.[1];
+        const ivHex  = line.match(/IV=0x([0-9a-fA-F]+)/i)?.[1];
         if (method === 'AES-128' && uri) keyUrl = new URL(uri, base).href;
-      } else if (!line.startsWith('#')) segments.push(new URL(line, base).href);
+        // FIX: iv was hardcoded to null — the IV= field from #EXT-X-KEY was never read,
+        // so AES-128 streams with an explicit IV would decrypt to garbage.
+        if (ivHex) {
+          const ivBytes = new Uint8Array(16);
+          const hex = ivHex.padStart(32, '0');
+          for (let i = 0; i < 16; i++) ivBytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+          iv = ivBytes;
+        }
+      } else if (!line.startsWith('#')) {
+        segments.push(new URL(line, base).href);
+      }
     }
     return { segments, keyUrl, iv, mediaSequence };
   }
@@ -392,13 +444,20 @@
   async function fetchWithRetry(url, tries = 4) {
     let err;
     for (let i = 1; i <= tries; i++) {
-      try { return await fetch(url, { credentials: 'include' }).then(r => r.arrayBuffer()); }
-      catch (e) { err = e; if (i < tries) await new Promise(r => setTimeout(r, 500 * 2 ** (i - 1))); }
+      try {
+        const r = await fetch(url, { credentials: 'include' });
+        // FIX: check r.ok — previously a 403/404 body was returned as segment data
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return await r.arrayBuffer();
+      } catch (e) {
+        err = e;
+        if (i < tries) await new Promise(r => setTimeout(r, 500 * 2 ** (i - 1)));
+      }
     }
     throw err;
   }
 
   function seqIv(n) { const iv = new Uint8Array(16); new DataView(iv.buffer).setUint32(12, n); return iv; }
 
-  console.log('[QMHv3 Bypass] loaded');
+  console.log('[QMHv3 Bypass] v1.1 loaded');
 })();
