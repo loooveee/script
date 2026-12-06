@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rou Video Download
 // @namespace    https://github.com/loooveee
-// @version      1.0.1
+// @version      1.0.2
 // @description  Tải video và phim bộ trên rou.video thành file MP4 (chất lượng cao nhất), ngay trong trình duyệt.
 // @author       loooveee
 // @homepageURL  https://github.com/loooveee/script/tree/main/rou-video-download
@@ -66,11 +66,29 @@
     throw new Error("Ảnh trả về không chứa dữ liệu video");
   }
 
+  // Vị trí gói MPEG-TS đầu tiên (byte 0x47 lặp lại mỗi 188 byte), -1 nếu không phải TS.
+  // Có đoạn chỉ dài 1-2 gói (chỉ có bảng PAT/PMT, không có hình/tiếng): vẫn là TS hợp lệ.
   function tsStart(u8) {
-    if (u8.length > 376 && u8[0] === 0x47 && u8[188] === 0x47) return 0;
+    if (u8.length >= 188 && u8.length % 188 === 0) {
+      let ok = true;
+      for (let i = 0; i < u8.length && ok; i += 188) ok = u8[i] === 0x47;
+      if (ok) return 0;
+    }
     const lim = Math.min(u8.length - 3 * 188, 65536);
     for (let i = 0; i < lim; i++) if (u8[i] === 0x47 && u8[i + 188] === 0x47 && u8[i + 376] === 0x47) return i;
     return -1;
+  }
+
+  // Đoạn có gói PES (dữ liệu hình/tiếng) hay chỉ có bảng PAT/PMT.
+  function tsHasMedia(u8) {
+    for (let i = 0; i + 188 <= u8.length; i += 188) {
+      if (u8[i] !== 0x47) continue;
+      const afc = (u8[i + 3] >> 4) & 3;
+      let p = i + 4;
+      if (afc & 2) p += 1 + u8[p];
+      if ((afc & 1) && (u8[i + 1] & 0x40) && p + 3 <= i + 188 && u8[p] === 0 && u8[p + 1] === 0 && u8[p + 2] === 1) return true;
+    }
+    return false;
   }
 
   // ===================== Playlist =====================
@@ -715,8 +733,10 @@
     // Ghép các đoạn đã tải theo đúng thứ tự.
     const feed = () => (feeding = feeding.then(async () => {
       while (fed < segs.length && results[fed]) {
-        tm.push(results[fed]);
-        tm.flush();
+        if (results[fed].length) {
+          tm.push(results[fed]);
+          tm.flush();
+        }
         results[fed] = null;
         fedBytes += sizes[fed];
         fed++;
@@ -745,7 +765,9 @@
           if (start < 0) throw new Error(`Đoạn ${i + 1} không phải video`);
           bytes += r.data.byteLength;
           sizes[i] = r.data.byteLength;
-          return start ? raw.subarray(start) : raw;
+          const seg = start ? raw.subarray(start) : raw;
+          // Đoạn đệm không có hình/tiếng (thời gian vẫn liền mạch giữa hai đoạn kề bên): bỏ qua khi ghép.
+          return tsHasMedia(seg) ? seg : new Uint8Array(0);
         }, stop);
         if (stop.aborted) throw abortError();
         results[i] = ts;
