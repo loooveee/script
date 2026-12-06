@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rou Video Download
 // @namespace    https://github.com/loooveee
-// @version      1.0.4
+// @version      1.0.5
 // @description  Tải video và phim bộ trên rou.video thành file MP4 (chất lượng cao nhất), ngay trong trình duyệt.
 // @author       loooveee
 // @homepageURL  https://github.com/maestroqn/script/tree/fix/ts-start-and-diagnostics/rou-video-download
@@ -779,10 +779,14 @@
       }
     }));
 
-    let playlistGen = 0, refreshes = 0, refreshing = null;
+    let playlistGen = 0, refreshes = 0, refreshing = null, playlistStatic = false;
     // Link đoạn video trong playlist có chữ ký hết hạn theo thời gian: khi gặp 403, lấy lại playlist mới
     // (gom nhiều luồng lỗi cùng lúc vào một lần gọi) và cập nhật URL cho các đoạn còn lại.
     const refreshPlaylist = async (seenGen, idx, cause) => {
+      if (playlistStatic) {
+        cause.noRetry = true;
+        throw cause;
+      }
       if (playlistGen !== seenGen) return;
       if (refreshing) return refreshing;
       if (refreshes >= 3) {
@@ -808,13 +812,14 @@
         refreshing = null;
       }
       if (segs[idx].url === prevUrl) {
+        playlistStatic = true;
         cause.noRetry = true;
         throw cause;
       }
     };
 
     const skippedSegs = [];
-    const maxSkip = segs.length >= 20 ? Math.min(5, Math.floor(segs.length * 0.05)) : 0;
+    const maxSkip = segs.length >= 20 ? Math.max(10, Math.floor(segs.length * 0.2)) : 0;
 
     const worker = async () => {
       while (true) {
@@ -1142,7 +1147,10 @@
         ok++;
         bar.className = "bar ok";
         bar.firstChild.style.width = "100%";
-        const skipNote = res.skipped?.length ? ` · bỏ qua ${res.skipped.length} đoạn lỗi (${res.skipped.join(", ")})` : "";
+        const skipList = res.skipped?.length ? [...res.skipped].sort((a, b) => a - b) : [];
+        const skipNote = skipList.length
+          ? ` · bỏ qua ${skipList.length} đoạn lỗi (${skipList.length > 5 ? `${skipList[0]}–${skipList[skipList.length - 1]}` : skipList.join(", ")})`
+          : "";
         log.append(el("div", { class: "ok" }, `✓ ${name} · ${fmtBytes(res.size)}` + (res.quality ? ` · ${res.quality}` : "") + skipNote));
       } catch (e) {
         if (e.name === "AbortError") break;
