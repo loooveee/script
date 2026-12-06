@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Rou Video Download
 // @namespace    https://github.com/loooveee
-// @version      1.0.5
+// @version      1.0.6
 // @description  Tải video và phim bộ trên rou.video thành file MP4 (chất lượng cao nhất), ngay trong trình duyệt.
 // @author       loooveee
 // @homepageURL  https://github.com/maestroqn/script/tree/fix/ts-start-and-diagnostics/rou-video-download
@@ -838,10 +838,10 @@
             try {
               r = await getBytes(segs[i].url, stop);
             } catch (e) {
-              if (e.status === 403) {
+              if (e.name !== "AbortError") {
                 console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}):`, e);
                 e.message = `Đoạn ${i + 1}: ${e.message}`;
-                await refreshPlaylist(gen, i, e);
+                if (e.status === 400 || e.status === 403) await refreshPlaylist(gen, i, e);
               }
               throw e;
             }
@@ -853,7 +853,7 @@
                 const err = httpError(htmlStatus);
                 console.error(`[rou-video-download] Đoạn ${i + 1} (${segs[i].url}): HTML ${htmlStatus}`);
                 err.message = `Đoạn ${i + 1}: ${err.message}`;
-                if (htmlStatus === 403) await refreshPlaylist(gen, i, err);
+                if (htmlStatus === 400 || htmlStatus === 403) await refreshPlaylist(gen, i, err);
                 throw err;
               }
               const info = sniffData(raw, r.type);
@@ -867,7 +867,7 @@
             return start ? raw.subarray(start) : raw;
           }, stop);
         } catch (e) {
-          if ((e.status === 403 || e.status === 404) && bytes > 0 && skippedSegs.length < maxSkip) {
+          if ((e.status === 400 || e.status === 403 || e.status === 404) && bytes > 0 && skippedSegs.length < maxSkip) {
             console.warn(`[rou-video-download] Bỏ qua đoạn ${i + 1} (${e.message})`);
             skippedSegs.push(i + 1);
             sizes[i] = 0;
