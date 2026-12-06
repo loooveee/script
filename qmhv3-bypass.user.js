@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         QMHv3 HLS Player & VIP Bypass
 // @namespace    http://tampermonkey.net/
-// @version      1.2
+// @version      1.3
 // @description  Bypass VIP/limit on qmhv3.lat — intercepts the HLS resolve call and replaces the player
 // @match        https://qmhv3.lat/*
 // @grant        none
@@ -305,6 +305,7 @@
     const video = document.createElement('video');
     video.controls = true;
     video.autoplay = true;
+    video.muted = true;      // start muted so autoplay is never blocked
     video.playsInline = true;
     Object.assign(video.style, {
       width: '100%', flex: '1', minHeight: '0',
@@ -325,12 +326,24 @@
       padding: '5px 10px', cursor: 'pointer', fontWeight: '600', flexShrink: '0',
     });
 
+    const unmuteBtn = document.createElement('button');
+    unmuteBtn.textContent = '🔇 Unmute';
+    Object.assign(unmuteBtn.style, {
+      border: '1px solid #555', background: '#ff0', color: '#111',
+      padding: '5px 10px', cursor: 'pointer', fontWeight: '600', flexShrink: '0',
+      display: 'none',
+    });
+    unmuteBtn.addEventListener('click', () => {
+      video.muted = false;
+      unmuteBtn.style.display = 'none';
+    });
+
     const status = document.createElement('span');
     status.textContent = 'Loading…';
     status.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
 
     dlBtn.addEventListener('click', () => downloadVideo(playlistUrl, dlBtn, status));
-    toolbar.append(dlBtn, status);
+    toolbar.append(dlBtn, unmuteBtn, status);
     wrapper.append(video, toolbar);
     document.body.appendChild(wrapper);
     playerPortal = wrapper;
@@ -345,7 +358,7 @@
       });
     }
 
-    const cleanup = await startHls(video, playlistUrl, status);
+    const cleanup = await startHls(video, playlistUrl, status, unmuteBtn);
     if (generation !== mountGeneration || !wrapper.isConnected) { cleanup(); return; }
     playerCleanup = () => {
       hlsInstance = null;
@@ -481,7 +494,7 @@
   }
 
   // ── HLS playback ──────────────────────────────────────────────────────────────
-  async function startHls(video, playlistUrl, statusEl) {
+  async function startHls(video, playlistUrl, statusEl, unmuteBtn) {
     const setStatus = (msg) => {
       statusEl.textContent = msg;
       badge(msg);
@@ -505,12 +518,16 @@
       });
       hls.on(Hls.Events.MANIFEST_PARSED, (_, data) => {
         console.log('[QMHv3] manifest parsed, levels:', data.levels?.length);
-        setStatus('▶ Ready');
-        video.play().catch(err => {
-          // Autoplay blocked — show a click-to-play prompt
-          console.warn('[QMHv3] autoplay blocked:', err.message);
-          setStatus('▶ Click the video to play (autoplay blocked)');
-          video.addEventListener('click', () => video.play().catch(() => {}), { once: true });
+        // Video is muted so play() will always succeed — show unmute button
+        video.play().then(() => {
+          setStatus('▶ Playing (muted — click 🔇 to unmute)');
+          unmuteBtn.style.display = '';
+        }).catch(err => {
+          console.warn('[QMHv3] play() failed even muted:', err.message);
+          setStatus('▶ Click the video to play');
+          video.addEventListener('click', () => {
+            video.play().catch(() => {});
+          }, { once: true });
         });
       });
       hls.on(Hls.Events.ERROR, (_, d) => {
@@ -534,8 +551,10 @@
 
     if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = playlistUrl;
-      video.play().catch(() => {});
-      setStatus('▶ Ready (native HLS)');
+      video.play().then(() => {
+        setStatus('▶ Playing (muted — click 🔇 to unmute)');
+        unmuteBtn.style.display = '';
+      }).catch(() => {});
       return () => { video.removeAttribute('src'); video.load(); };
     }
 
@@ -636,5 +655,5 @@
 
   function seqIv(n) { const iv = new Uint8Array(16); new DataView(iv.buffer).setUint32(12, n); return iv; }
 
-  console.log('[QMHv3 Bypass] v1.2 loaded');
+  console.log('[QMHv3 Bypass] v1.3 loaded');
 })();
